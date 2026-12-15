@@ -481,10 +481,6 @@ These metrics help evaluate the model's ability to distinguish between normal an
 
 *Actual evaluation results will be added after model training and testing.*
 
-## 📸 Screenshots
-
-Screenshots of the application, model outputs, and detection results will be added here as development progresses.
-
 ## 🔮 Future Improvements
 
 - Real-Time Network Traffic Monitoring

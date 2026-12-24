@@ -1,0 +1,13 @@
+[theme]
+base = "dark"
+primaryColor = "#20C7A4"
+backgroundColor = "#07111F"
+secondaryBackgroundColor = "#102235"
+textColor = "#E7F1F8"
+font = "sans-serif"
+
+[theme.sidebar]
+backgroundColor = "#0B1726"
+
+[server]
+headless = true

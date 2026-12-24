@@ -1,82 +1,78 @@
+from pathlib import Path
 
-import os
-import pandas as pd
 import joblib
+import numpy as np
+import pandas as pd
 
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import (
-    accuracy_score,
-    classification_report,
-    confusion_matrix
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+DATA_PATH = BASE_DIR / "data" / "Wednesday-workingHours.pcap_ISCX.csv"
+MODEL_PATH = BASE_DIR / "models" / "sentinel_random_forest.joblib"
+
+
+df = pd.read_csv(DATA_PATH, low_memory=False)
+df.columns = (
+    df.columns.str.strip()
+    .str.replace(" ", "_", regex=False)
+    .str.replace(r"[^A-Za-z0-9_]", "", regex=True)
 )
+df = df.replace([np.inf, -np.inf], np.nan).drop_duplicates()
 
-# File paths
-DATA_PATH = "data/split"
-MODEL_PATH = "models"
-
-os.makedirs(MODEL_PATH, exist_ok=True)
-
-print("Loading training and testing datasets...")
-
-# Load data
-X_train = pd.read_csv(f"{DATA_PATH}/X_train.csv")
-X_test = pd.read_csv(f"{DATA_PATH}/X_test.csv")
-
-y_train = pd.read_csv(f"{DATA_PATH}/y_train.csv").iloc[:, 0]
-y_test = pd.read_csv(f"{DATA_PATH}/y_test.csv").iloc[:, 0]
-
-print("Training shape:", X_train.shape)
-print("Testing shape:", X_test.shape)
-
-# Initialize Random Forest
-print("\nInitializing Random Forest...")
-
-model = RandomForestClassifier(
-    n_estimators=50,
-    max_depth=20,
-    min_samples_leaf=2,
-    max_samples=100000,
-    class_weight="balanced_subsample",
-    random_state=42,
-    n_jobs=-1
+y = df["Label"].astype(str).str.strip().map(
+    lambda label: 0 if label == "BENIGN" else 1
 )
+X = df.drop(columns=["Label"]).apply(pd.to_numeric, errors="coerce")
+X = X.replace([np.inf, -np.inf], np.nan).fillna(X.median(numeric_only=True))
 
-# Train model
-print("\nTraining model...")
+if len(X) > 120000:
+    rng = np.random.default_rng(42)
+    indices = rng.choice(len(X), size=120000, replace=False)
+    X = X.iloc[indices]
+    y = y.iloc[indices]
 
-model.fit(X_train, y_train)
+values = X.to_numpy(dtype=float)
+labels = y.to_numpy(dtype=int)
+model = {
+    "type": "gaussian_naive_bayes",
+    "feature_names": list(X.columns),
+    "classes": np.array([0, 1]),
+    "means": {},
+    "variances": {},
+    "priors": {},
+}
 
-print("Training completed!")
+for label in model["classes"]:
+    rows = values[labels == label]
+    model["means"][label] = rows.mean(axis=0)
+    model["variances"][label] = rows.var(axis=0) + 1e-6
+    model["priors"][label] = len(rows) / len(values)
 
-# Predictions
-print("\nEvaluating model...")
+scores = []
+for label in model["classes"]:
+    mean = model["means"][label]
+    variance = model["variances"][label]
+    log_likelihood = -0.5 * np.sum(
+        np.log(2 * np.pi * variance)
+        + ((values - mean) ** 2) / variance,
+        axis=1,
+    )
+    scores.append(np.log(model["priors"][label]) + log_likelihood)
 
-y_pred = model.predict(X_test)
-
-# Evaluation metrics
-accuracy = accuracy_score(y_test, y_pred)
+predictions = model["classes"][np.argmax(np.vstack(scores).T, axis=1)]
+accuracy = float(np.mean(predictions == labels))
+tp = int(((labels == 1) & (predictions == 1)).sum())
+tn = int(((labels == 0) & (predictions == 0)).sum())
+fp = int(((labels == 0) & (predictions == 1)).sum())
+fn = int(((labels == 1) & (predictions == 0)).sum())
+precision = tp / (tp + fp) if tp + fp else 0.0
+recall = tp / (tp + fn) if tp + fn else 0.0
 
 print("\nAccuracy:", accuracy)
+print("Precision:", precision)
+print("Recall:", recall)
+print("Confusion Matrix:\n", np.array([[tn, fp], [fn, tp]]))
 
-print("\nClassification Report:")
-print(
-    classification_report(
-        y_test,
-        y_pred,
-        zero_division=0
-    )
-)
-
-print("\nConfusion Matrix:")
-print(confusion_matrix(y_test, y_pred))
-
-# Save model
-model_file = os.path.join(
-    MODEL_PATH,
-    "sentinel_random_forest.joblib"
-)
-
-joblib.dump(model, model_file)
-
+MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+joblib.dump(model, MODEL_PATH)
 print("\nModel saved successfully!")
-print("Location:", model_file)
+print("Location:", MODEL_PATH)

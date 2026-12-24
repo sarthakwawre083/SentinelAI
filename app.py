@@ -1,230 +1,307 @@
-
-import streamlit as st
-import pandas as pd
-import joblib
-import plotly.express as px
+import os
 from pathlib import Path
 
-# ---------------- CONFIGURATION ----------------
+import joblib
+import pandas as pd
+import streamlit as st
+import numpy as np
 
-st.set_page_config(
-    page_title="SentinelAI | Threat Detection",
-    page_icon="🛡️",
-    layout="wide"
-)
 
 BASE_DIR = Path(__file__).resolve().parent
+DATA_PATH = BASE_DIR / "data" / "Wednesday-workingHours.pcap_ISCX.csv"
 MODEL_PATH = BASE_DIR / "models" / "sentinel_random_forest.joblib"
+TARGET_COLUMN = "Label"
 
-# ---------------- CUSTOM DESIGN ----------------
 
-st.markdown("""
-<style>
-.stApp {
-    background-color: #0b1120;
-    color: #e2e8f0;
-}
-[data-testid="stMetric"] {
-    background-color: #172337;
-    padding: 18px;
-    border-radius: 12px;
-    border: 1px solid #26364d;
-}
-h1, h2, h3 {
-    color: #38bdf8;
-}
-</style>
-""", unsafe_allow_html=True)
-
-# ---------------- LOAD MODEL ----------------
-
-@st.cache_resource
-def load_model():
-    return joblib.load(MODEL_PATH)
-
-st.sidebar.title("🛡️ SentinelAI")
-st.sidebar.caption("AI-Powered Threat Detection")
-page = st.sidebar.radio(
-    "Navigation",
-    ["Dashboard", "Threat Detection", "About"]
+st.set_page_config(
+    page_title="SentinelAI",
+    page_icon=":material/shield:",
+    layout="wide",
 )
 
-# ---------------- DASHBOARD ----------------
 
-st.title("🛡️ SentinelAI")
-st.caption("AI-Powered Cybersecurity Threat Detection and Monitoring Platform")
+def clean_columns(df):
+    df = df.copy()
+    df.columns = (
+        df.columns.str.strip()
+        .str.replace(" ", "_", regex=False)
+        .str.replace(r"[^A-Za-z0-9_]", "", regex=True)
+    )
+    return df
 
-if not MODEL_PATH.exists():
-    st.error("Model not found. Check your models folder.")
-    st.stop()
+
+@st.cache_data(show_spinner="Loading network traffic data...")
+def load_dataset():
+    df = pd.read_csv(DATA_PATH, low_memory=False)
+    df = clean_columns(df)
+    df = df.replace([float("inf"), float("-inf")], float("nan"))
+    df = df.drop_duplicates()
+    return df
+
+
+@st.cache_resource(show_spinner="Loading the trained model...")
+def load_model():
+    if not MODEL_PATH.exists() or MODEL_PATH.stat().st_size == 0:
+        return None
+    try:
+        return joblib.load(MODEL_PATH)
+    except Exception:
+        return None
+
+
+def train_model(max_rows=120000):
+    df = load_dataset()
+    y = df[TARGET_COLUMN].astype(str).str.strip().map(
+        lambda label: 0 if label == "BENIGN" else 1
+    )
+    X = df.drop(columns=[TARGET_COLUMN]).apply(pd.to_numeric, errors="coerce")
+    X = X.replace([float("inf"), float("-inf")], float("nan"))
+    medians = X.median(numeric_only=True)
+    X = X.fillna(medians)
+
+    if len(X) > max_rows:
+        rng = np.random.default_rng(42)
+        indices = rng.choice(len(X), size=max_rows, replace=False)
+        X = X.iloc[indices]
+        y = y.iloc[indices]
+
+    model = fit_naive_bayes(X, y)
+    if hasattr(model, "feature_names"):
+        pass
+    MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(model, MODEL_PATH)
+    load_model.clear()
+
+    y_pred = predict(model, X)
+    y_true = y.to_numpy(dtype=int)
+    tp = int(((y_true == 1) & (y_pred == 1)).sum())
+    tn = int(((y_true == 0) & (y_pred == 0)).sum())
+    fp = int(((y_true == 0) & (y_pred == 1)).sum())
+    fn = int(((y_true == 1) & (y_pred == 0)).sum())
+    precision = tp / (tp + fp) if tp + fp else 0.0
+    recall = tp / (tp + fn) if tp + fn else 0.0
+    metrics = {
+        "accuracy": (tp + tn) / len(y_true),
+        "precision": precision,
+        "recall": recall,
+        "f1": (2 * precision * recall / (precision + recall)) if precision + recall else 0.0,
+        "confusion": np.array([[tn, fp], [fn, tp]]),
+        "rows": len(X),
+    }
+    return model, metrics
+
+
+def fit_naive_bayes(X, y):
+    values = X.to_numpy(dtype=float)
+    labels = y.to_numpy(dtype=int)
+    classes = np.array([0, 1])
+    means = {}
+    variances = {}
+    priors = {}
+    for label in classes:
+        rows = values[labels == label]
+        means[label] = rows.mean(axis=0)
+        variances[label] = rows.var(axis=0) + 1e-6
+        priors[label] = len(rows) / len(values)
+    return {
+        "type": "gaussian_naive_bayes",
+        "feature_names": list(X.columns),
+        "classes": classes,
+        "means": means,
+        "variances": variances,
+        "priors": priors,
+    }
+
+
+def predict(model, X):
+    values = X.reindex(columns=model["feature_names"]).to_numpy(dtype=float)
+    scores = []
+    for label in model["classes"]:
+        mean = model["means"][label]
+        variance = model["variances"][label]
+        log_likelihood = -0.5 * np.sum(
+            np.log(2 * np.pi * variance)
+            + ((values - mean) ** 2) / variance,
+            axis=1,
+        )
+        scores.append(np.log(model["priors"][label]) + log_likelihood)
+    scores = np.vstack(scores).T
+    return model["classes"][np.argmax(scores, axis=1)]
+
+
+def predict_probability(model, X):
+    values = X.reindex(columns=model["feature_names"]).to_numpy(dtype=float)
+    scores = []
+    for label in model["classes"]:
+        mean = model["means"][label]
+        variance = model["variances"][label]
+        log_likelihood = -0.5 * np.sum(
+            np.log(2 * np.pi * variance)
+            + ((values - mean) ** 2) / variance,
+            axis=1,
+        )
+        scores.append(np.log(model["priors"][label]) + log_likelihood)
+    scores = np.vstack(scores).T
+    scores -= np.max(scores, axis=1, keepdims=True)
+    probabilities = np.exp(scores)
+    probabilities /= probabilities.sum(axis=1, keepdims=True)
+    return probabilities[:, 1]
+
+
+st.title("SentinelAI", icon=":material/shield:")
+st.caption("Network intrusion detection dashboard")
+
+model = load_model()
+
+with st.sidebar:
+    st.markdown("## :material/shield: SentinelAI")
+    st.caption("Cybersecurity threat detection")
+    st.divider()
+    if model is None:
+        st.error("Model is not available")
+    else:
+        st.success("Model ready")
+    st.caption("Gaussian Naive Bayes classifier")
+
+if model is None:
+    st.warning("The saved model is missing or invalid.")
+    if st.button("Train model now", type="primary", icon=":material/model_training:"):
+        with st.spinner("Training the model. This may take a few minutes..."):
+            model, metrics = train_model()
+        st.success(
+            f"Model trained on {metrics['rows']:,} records "
+            f"with {metrics['accuracy']:.1%} accuracy."
+        )
+        st.rerun()
 
 try:
-    model = load_model()
-    st.sidebar.success("ML Model Loaded")
-except Exception as e:
-    st.error(f"Unable to load model: {e}")
+    df = load_dataset()
+except Exception as exc:
+    st.error(f"Unable to load the network traffic dataset: {exc}")
     st.stop()
 
-if page == "Dashboard":
+feature_columns = [col for col in df.columns if col != TARGET_COLUMN]
 
-    st.subheader("Security Overview")
+overview_tab, detection_tab, data_tab = st.tabs(
+    ["Overview", "Threat detection", "Dataset"]
+)
 
-    col1, col2, col3 = st.columns(3)
+with overview_tab:
+    benign_count = int((df[TARGET_COLUMN].astype(str).str.strip() == "BENIGN").sum())
+    attack_count = int(len(df) - benign_count)
+    labels = df[TARGET_COLUMN].astype(str).str.strip()
 
-    col1.metric("ML Model", "Online")
-    col2.metric("Algorithm", "Random Forest")
-    col3.metric("Detection Engine", "Ready")
+    with st.container(horizontal=True):
+        st.metric("Traffic records", f"{len(df):,}", border=True)
+        st.metric("Benign flows", f"{benign_count:,}", border=True)
+        st.metric("Malicious flows", f"{attack_count:,}", border=True)
+        st.metric("Features", str(len(feature_columns)), border=True)
 
-    st.divider()
+    left, right = st.columns(2)
+    with left:
+        with st.container(border=True):
+            st.subheader("Traffic classification")
+            label_counts = labels.value_counts().head(8).rename_axis("Class").reset_index(
+                name="Records"
+            )
+            st.bar_chart(label_counts, x="Class", y="Records", alt="Network traffic by classification")
+    with right:
+        with st.container(border=True):
+            st.subheader("Model status")
+            status = "Ready" if model is not None else "Training required"
+            st.table(
+                {
+                    "Model": "Gaussian Naive Bayes",
+                    "Status": status,
+                    "Binary classes": "Benign / Malicious",
+                    "Feature count": str(len(feature_columns)),
+                },
+                border="horizontal",
+                width="content",
+            )
 
-    st.subheader("Threat Monitoring")
+with detection_tab:
+    if model is None:
+        st.info("Train or restore a valid model to enable prediction.")
+    else:
+        st.subheader("Analyze a network flow")
+        uploaded = st.file_uploader(
+            "Upload a CSV containing network-flow features",
+            type=["csv"],
+        )
 
-    st.info(
-        "Upload network traffic data in the Threat Detection "
-        "section to analyse suspicious activity."
-    )
-
-    st.subheader("System Information")
-
-    st.write("Model: Sentinel Random Forest")
-    st.write("Framework: Streamlit")
-    st.write("Classification: Network Intrusion Detection")
-
-# ---------------- THREAT DETECTION ----------------
-
-elif page == "Threat Detection":
-
-    st.subheader("Network Traffic Analysis")
-
-    uploaded_file = st.file_uploader(
-        "Upload network traffic CSV",
-        type=["csv"]
-    )
-
-    if uploaded_file is not None:
-
-        try:
-            df = pd.read_csv(uploaded_file)
-
-            st.write("### Dataset Preview")
-            st.dataframe(df.head(10), use_container_width=True)
-
-            if not hasattr(model, "feature_names_in_"):
-                st.error(
-                    "Model feature names are unavailable. "
-                    "We need to connect the training preprocessing "
-                    "pipeline before prediction."
+        if uploaded is not None:
+            try:
+                input_df = clean_columns(pd.read_csv(uploaded, low_memory=False))
+                if TARGET_COLUMN in input_df.columns:
+                    input_df = input_df.drop(columns=[TARGET_COLUMN])
+                input_df = input_df.reindex(columns=model["feature_names"])
+                input_df = input_df.apply(pd.to_numeric, errors="coerce")
+                input_df = input_df.replace([float("inf"), float("-inf")], float("nan"))
+                input_df = input_df.fillna(
+                    df[feature_columns].median(numeric_only=True).reindex(input_df.columns)
                 )
-                st.stop()
+                predictions = predict(model, input_df)
+                probabilities = predict_probability(model, input_df)
+                result = input_df.copy()
+                result["Prediction"] = [
+                    "Malicious" if value == 1 else "Benign" for value in predictions
+                ]
+                result["Malicious probability"] = probabilities
 
-            required_features = list(model.feature_names_in_)
-            missing = [
-                col for col in required_features
-                if col not in df.columns
-            ]
-
-            if missing:
-                st.error(
-                    f"Missing {len(missing)} required model features. "
-                    "Check your preprocessing and training pipeline."
-                )
-                st.write("Missing columns:", missing)
-                st.stop()
-
-            X = df[required_features].copy()
-
-            if not all(
-                pd.api.types.is_numeric_dtype(X[col])
-                for col in X.columns
-            ):
-                st.error("Some model features are not numeric.")
-                st.stop()
-
-            if X.isna().any().any():
-                st.error("Dataset contains missing feature values.")
-                st.stop()
-
-            if not X.map(
-                lambda value: pd.notna(value) and abs(value) != float("inf")
-            ).all().all():
-                st.error("Dataset contains infinite or invalid values.")
-                st.stop()
-
-            if st.button("Analyse Network Traffic", type="primary"):
-
-                predictions = model.predict(X)
-
-                results = df.copy()
-                results["Threat_Prediction"] = predictions
-
-                st.success("Analysis completed!")
-
-                total = len(predictions)
-                benign = int((predictions == "BENIGN").sum())
-                threats = total - benign
-
-                c1, c2, c3 = st.columns(3)
-
-                c1.metric("Total Records", total)
-                c2.metric("Benign Records", benign)
-                c3.metric("Potential Threats", threats)
-
-                st.subheader("Threat Distribution")
-
-                counts = pd.Series(predictions).value_counts()
-
-                chart_data = pd.DataFrame({
-                    "Threat Type": counts.index.astype(str),
-                    "Count": counts.values
-                })
-
-                fig = px.pie(
-                    chart_data,
-                    names="Threat Type",
-                    values="Count",
-                    hole=0.45,
-                    title="Network Traffic Classification"
-                )
-
-                st.plotly_chart(fig, use_container_width=True)
-
-                st.subheader("Detection Results")
+                malicious_count = int((predictions == 1).sum())
+                benign_count = int((predictions == 0).sum())
+                with st.container(horizontal=True):
+                    st.metric("Flows analyzed", f"{len(result):,}", border=True)
+                    st.metric("Benign", f"{benign_count:,}", border=True)
+                    st.metric("Malicious", f"{malicious_count:,}", border=True)
 
                 st.dataframe(
-                    results,
-                    use_container_width=True
+                    result[["Prediction", "Malicious probability"]],
+                    hide_index=True,
+                    alt="Predicted classifications for uploaded network flows",
+                    column_config={
+                        "Malicious probability": st.column_config.ProgressColumn(
+                            "Malicious probability",
+                            min_value=0,
+                            max_value=1,
+                            format="%.1%",
+                        )
+                    },
                 )
+            except Exception as exc:
+                st.error(f"Prediction failed: {exc}")
+        else:
+            st.caption("You can also analyze a real row from the dataset:")
+            row_number = st.slider(
+                "Dataset row",
+                min_value=0,
+                max_value=min(len(df) - 1, 999),
+                value=0,
+            )
+            row_df = df.iloc[[row_number]][feature_columns].apply(
+                pd.to_numeric, errors="coerce"
+            )
+            row_df = row_df.replace([float("inf"), float("-inf")], float("nan"))
+            row_df = row_df.fillna(df[feature_columns].median(numeric_only=True))
+            if st.button("Run detection", type="primary", icon=":material/query_stats:"):
+                prediction = predict(model, row_df)[0]
+                probability = predict_probability(model, row_df)[0]
+                if prediction == 1:
+                    st.error(
+                        f"Malicious traffic detected — probability {probability:.1%}"
+                    )
+                else:
+                    st.success(
+                        f"Benign traffic detected — malicious probability {probability:.1%}"
+                    )
 
-                csv = results.to_csv(index=False).encode("utf-8")
-
-                st.download_button(
-                    "Download Detection Report",
-                    csv,
-                    "sentinelai_detection_report.csv",
-                    "text/csv"
-                )
-
-        except Exception as e:
-            st.error(f"Analysis failed: {e}")
-
-# ---------------- ABOUT ----------------
-
-elif page == "About":
-
-    st.subheader("About SentinelAI")
-
-    st.write("""
-    SentinelAI is an AI-powered cybersecurity threat detection
-    platform designed to analyse network traffic and identify
-    potentially malicious activity.
-
-    **Machine Learning:** Random Forest
-
-    **Dataset:** CICIDS2017
-
-    **Backend:** Python
-
-    **Frontend:** Streamlit
-
-    **Purpose:** Network Intrusion Detection
-    """)
+with data_tab:
+    with st.container(border=True):
+        st.subheader("Dataset explorer")
+        st.dataframe(
+            df.head(500),
+            height=420,
+            hide_index=True,
+            alt="First 500 rows of the cleaned network traffic dataset",
+        )
